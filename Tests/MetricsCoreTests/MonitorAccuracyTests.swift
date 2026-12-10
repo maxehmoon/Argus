@@ -75,20 +75,39 @@ struct MonitorAccuracyTests {
     #expect(rates.sample(["utun1": IOCounters(first: 20_000, second: 30_000)], at: 22) == nil)
   }
 
+  @Test func rebasesNetworkRatesWhenAnInterfaceIndexChanges() {
+    var rates = CounterRateSampler<NetworkInterfaceIdentifier>()
+    let first = NetworkInterfaceIdentifier(name: "utun1", index: 4)
+    let replacement = NetworkInterfaceIdentifier(name: "utun1", index: 5)
+    #expect(rates.sample([first: IOCounters(first: 100, second: 200)], at: 1) == nil)
+    #expect(rates.sample([replacement: IOCounters(first: 300, second: 400)], at: 2) == nil)
+    #expect(
+      rates.sample([replacement: IOCounters(first: 330, second: 450)], at: 3)
+        == CounterRates(first: 30, second: 50))
+  }
+
   @Test func filtersDiskImagesButKeepsInternalAndExternalDisks() {
     #expect(
       isPhysicalStorageDevice([
         "Physical Interconnect": "Apple Fabric", "Physical Interconnect Location": "Internal",
-      ]))
+      ]) == true)
     #expect(
       isPhysicalStorageDevice([
         "Physical Interconnect": "USB", "Physical Interconnect Location": "External",
-      ]))
+      ]) == true)
     #expect(
-      !isPhysicalStorageDevice([
+      isPhysicalStorageDevice([
         "Physical Interconnect": "Virtual Interface", "Physical Interconnect Location": "File",
-      ]))
-    #expect(!isPhysicalStorageDevice(nil))
+      ]) == false)
+    #expect(isPhysicalStorageDevice(["Physical Interconnect Location": "RAM"]) == false)
+  }
+
+  @Test func leavesIncompleteDiskClassificationUnknownUntilMetadataArrives() {
+    #expect(isPhysicalStorageDevice(nil) == nil)
+    var characteristics = ["Physical Interconnect": "USB"]
+    #expect(isPhysicalStorageDevice(characteristics) == nil)
+    characteristics["Physical Interconnect Location"] = "External"
+    #expect(isPhysicalStorageDevice(characteristics) == true)
   }
 
   @Test func selectsOneRoutingLayerAndSupportsIPv6OnlyConnections() {
@@ -208,15 +227,54 @@ struct MonitorAccuracyTests {
   @Test func incompleteNetworkOutputIsUnavailable() {
     #expect(NetTopOutputParser.parseFinalDeltaBlock("error") == nil)
     #expect(
-      NetTopOutputParser.parseFinalDeltaBlock(",bytes_in,bytes_out,\nApp.1,100,200,\n") == nil)
+      NetTopOutputParser.parseFinalDeltaBlock("time,,bytes_in,bytes_out,\n10:00:00,App.1,100,200,\n")
+        == nil)
     #expect(
-      NetTopOutputParser.parseFinalDeltaBlock(",bytes_in,bytes_out,\n,bytes_in,bytes_out,\n") == [])
+      NetTopOutputParser.parseFinalDeltaBlock(
+        "time,,bytes_in,bytes_out,\ntime,,bytes_in,bytes_out,\n10:00:01,App.1,100,200,\n"
+      ) == nil)
+    #expect(
+      NetTopOutputParser.parseFinalDeltaBlock("time,,bytes_in,bytes_out,\ntime,,bytes_in,bytes_out,\n")
+        == [])
   }
 
   @Test func malformedNetworkCountersAreUnavailable() {
     #expect(
       NetTopOutputParser.parseFinalDeltaBlock(
-        ",bytes_in,bytes_out,\n,bytes_in,bytes_out,\nApp.1,nan,200,\n"
+        """
+        time,,bytes_in,bytes_out,
+        10:00:00.100000,App.1,100,200,
+        time,,bytes_in,bytes_out,
+        10:00:01.100000,App.1,nan,200,
+        """
+      ) == nil)
+  }
+
+  @Test func usesElapsedNetworkTimeAcrossMidnight() throws {
+    let samples = try #require(
+      NetTopOutputParser.parseFinalDeltaBlock(
+        """
+        time,,bytes_in,bytes_out,
+        23:59:59.500000,App.1,100,200,
+        time,,bytes_in,bytes_out,
+        00:00:01.000000,App.1,1500,3000,
+        00:00:01.000031,App.2,3000,4500,
+        """
+      ))
+    #expect(samples.map(\.downloadBytesPerSecond) == [1_000, 2_000])
+    #expect(samples.map(\.uploadBytesPerSecond) == [2_000, 3_000])
+  }
+
+  @Test(arguments: ["10:00:00", "09:59:59", "10:00:05", "10:00:60", "invalid"])
+  func rejectsInvalidNetworkSampleIntervals(secondTimestamp: String) {
+    #expect(
+      NetTopOutputParser.parseFinalDeltaBlock(
+        """
+        time,,bytes_in,bytes_out,
+        10:00:00,App.1,100,200,
+        time,,bytes_in,bytes_out,
+        \(secondTimestamp),App.1,300,600,
+        """
       ) == nil)
   }
 
@@ -265,6 +323,7 @@ struct MonitorAccuracyTests {
   private func batch(time: UInt64, cpu: UInt64 = 0, energy: UInt64 = 0) -> ProcessSampleBatch {
     ProcessSampleBatch(
       timestamp: time,
+      absoluteTimestamp: time,
       samples: [
         10: RawProcessSample(
           pid: 10, startTime: 1, cpuTimeTicks: cpu, footprint: 0, energyNanojoules: energy)

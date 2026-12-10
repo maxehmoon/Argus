@@ -300,7 +300,7 @@ private struct StartAtLoginSettingsRow: View {
         Toggle(
           "Start Argus at login",
           isOn: Binding(
-            get: { status == .enabled },
+            get: { status.isRegisteredForLogin },
             set: { setEnabled($0) }
           )
         )
@@ -340,17 +340,28 @@ private struct StartAtLoginSettingsRow: View {
     defer { refreshStatus() }
 
     do {
-      if enabled {
-        if service.status == .requiresApproval {
-          SMAppService.openSystemSettingsLoginItems()
-        } else if service.status != .enabled {
-          try service.register()
-        }
-      } else if service.status == .enabled || service.status == .requiresApproval {
-        try service.unregister()
-      }
+      try service.status.updateLoginRegistration(
+        enabled: enabled, register: service.register, unregister: service.unregister
+      )
     } catch {
       errorMessage = error.localizedDescription
+    }
+  }
+}
+
+extension SMAppService.Status {
+  var isRegisteredForLogin: Bool {
+    self == .enabled || self == .requiresApproval
+  }
+
+  func updateLoginRegistration(
+    enabled: Bool, register: () throws -> Void, unregister: () throws -> Void
+  ) rethrows {
+    guard enabled != isRegisteredForLogin else { return }
+    if enabled {
+      try register()
+    } else {
+      try unregister()
     }
   }
 }

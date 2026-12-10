@@ -144,6 +144,7 @@ public actor ProcessStatsSampler {
       )
     }
     let count = max(0, Int(bytesWritten) / MemoryLayout<pid_t>.stride)
+    let absoluteTimestamp = mach_absolute_time()
     let timestamp = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
     var samples: [pid_t: RawProcessSample] = [:]
     samples.reserveCapacity(count)
@@ -153,7 +154,12 @@ public actor ProcessStatsSampler {
       samples[pid] = sample
     }
 
-    return samples.isEmpty ? nil : ProcessSampleBatch(timestamp: timestamp, samples: samples)
+    guard !samples.isEmpty else { return nil }
+    return ProcessSampleBatch(
+      timestamp: timestamp,
+      absoluteTimestamp: absoluteTimestamp,
+      samples: samples
+    )
   }
 
   private static func processSample(pid: pid_t) -> RawProcessSample? {
@@ -210,7 +216,21 @@ struct RawProcessSample: Sendable, Equatable {
 
 struct ProcessSampleBatch: Sendable, Equatable {
   let timestamp: UInt64
+  // Process start times use Mach absolute time, which excludes sleep.
+  let absoluteTimestamp: UInt64
   let samples: [pid_t: RawProcessSample]
+
+  func baseline(for sample: RawProcessSample, in current: Self) -> RawProcessSample? {
+    if let prior = samples[sample.pid], prior.startTime == sample.startTime {
+      return prior
+    }
+    // Use a zero baseline only for a process whose lifetime began during this interval.
+    guard sample.startTime > absoluteTimestamp,
+      sample.startTime <= current.absoluteTimestamp
+    else { return nil }
+    return RawProcessSample(
+      pid: sample.pid, startTime: sample.startTime, cpuTimeTicks: 0, footprint: 0)
+  }
 }
 
 struct ProcessIdentity: Sendable, Equatable {
@@ -291,8 +311,7 @@ func rankCPUApplications(
 
   for (pid, sample) in current.samples {
     guard
-      let prior = previous.samples[pid],
-      prior.startTime == sample.startTime,
+      let prior = previous.baseline(for: sample, in: current),
       sample.cpuTimeTicks >= prior.cpuTimeTicks
     else {
       continue
@@ -362,8 +381,7 @@ func rankEnergyApplications(
 
   for (pid, sample) in current.samples {
     guard
-      let prior = previous.samples[pid],
-      prior.startTime == sample.startTime,
+      let prior = previous.baseline(for: sample, in: current),
       sample.energyNanojoules >= prior.energyNanojoules
     else { continue }
 
@@ -402,8 +420,7 @@ func rankStorageApplications(
 
   for (pid, sample) in current.samples {
     guard
-      let prior = previous.samples[pid],
-      prior.startTime == sample.startTime,
+      let prior = previous.baseline(for: sample, in: current),
       sample.diskReadBytes >= prior.diskReadBytes,
       sample.diskWriteBytes >= prior.diskWriteBytes
     else { continue }

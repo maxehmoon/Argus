@@ -58,10 +58,11 @@ enum WidgetKind: String, CaseIterable, Identifiable, Sendable {
 
   var sectionTitle: String {
     switch self {
-    case .cpu, .memory: "Top Applications"
+    case .cpu: "CPU · Readable Processes"
+    case .memory: "Memory · Readable Processes"
     case .network: "External Network Activity"
-    case .storage: "Application Disk I/O"
-    case .battery: "CPU Power by Application"
+    case .storage: "Disk I/O · Readable Processes"
+    case .battery: "CPU Power · Readable Processes"
     }
   }
 
@@ -69,7 +70,7 @@ enum WidgetKind: String, CaseIterable, Identifiable, Sendable {
     switch self {
     case .cpu: "Measuring live CPU…"
     case .memory: "Finding memory-heavy apps…"
-    case .network: "Measuring one second of traffic…"
+    case .network: "Measuring network traffic…"
     case .storage: "Measuring one second of disk activity…"
     default: "Loading…"
     }

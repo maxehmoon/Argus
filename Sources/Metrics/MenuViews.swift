@@ -36,6 +36,7 @@ private final class ResourceHistoryModel: ObservableObject {
   private(set) var secondaryValues: [Double?] = []
   private(set) var breaks: [Bool] = []
   private(set) var referenceDate = Date()
+  private(set) var observedMaximum: Double = 0
 
   init(historyInterval: TimeInterval) {
     self.historyInterval = max(1, historyInterval)
@@ -53,6 +54,10 @@ private final class ResourceHistoryModel: ObservableObject {
     self.secondaryValues = secondaryValues
     self.breaks = breaks
     self.historyInterval = max(1, historyInterval)
+    observedMaximum = max(
+      primaryValues.compactMap { $0 }.max() ?? 0,
+      secondaryValues.compactMap { $0 }.max() ?? 0
+    )
     referenceDate = Date()
     revision &+= 1
   }
@@ -87,11 +92,7 @@ private struct ResourceHistoryContent: View {
         let positionOffset = elapsed / model.historyInterval
         let positions = model.positions.map { $0 - positionOffset }
 
-        let observedMaximum = max(
-          model.primaryValues.compactMap { $0 }.max() ?? 0,
-          model.secondaryValues.compactMap { $0 }.max() ?? 0
-        )
-        let maximum = max(1, fixedMaximum ?? observedMaximum * 1.12)
+        let maximum = max(1, fixedMaximum ?? model.observedMaximum * 1.12)
 
         drawSeries(
           model.primaryValues,
