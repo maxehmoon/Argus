@@ -3,8 +3,8 @@ import Sparkle
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-  private let preferences = WidgetPreferences()
-  private let updaterController = SPUStandardUpdaterController(
+  private lazy var preferences = WidgetPreferences()
+  private lazy var updaterController = SPUStandardUpdaterController(
     startingUpdater: true,
     updaterDelegate: nil,
     userDriverDelegate: nil
@@ -13,6 +13,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   private var settingsWindowController: SettingsWindowController?
 
   func applicationDidFinishLaunching(_ notification: Notification) {
+    #if DEBUG
+    let environment = ProcessInfo.processInfo.environment
+    guard environment["XCTestConfigurationFilePath"] == nil,
+      environment["XCTestBundlePath"] == nil
+    else { return }
+    #endif
+
     NSApp.setActivationPolicy(.accessory)
     installApplicationMenu()
 
@@ -24,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     )
     menuBarController = controller
     controller.start()
+    _ = updaterController
   }
 
   func applicationWillTerminate(_ notification: Notification) {
@@ -49,6 +57,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     )
     settingsItem.target = self
     applicationMenu.addItem(settingsItem)
+    applicationMenu.addItem(.separator())
+    applicationMenu.addItem(
+      withTitle: "Quit Argus", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"
+    ).target = NSApp
     applicationItem.submenu = applicationMenu
     mainMenu.addItem(applicationItem)
     NSApp.mainMenu = mainMenu

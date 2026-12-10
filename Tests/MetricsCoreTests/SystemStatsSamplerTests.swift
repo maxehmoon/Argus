@@ -82,6 +82,7 @@ struct SystemStatsSamplerTests {
   func ranksAndAggregatesApplicationCPU() {
     let previous = ProcessSampleBatch(
       timestamp: 1_000,
+      absoluteTimestamp: 1_000,
       samples: [
         10: RawProcessSample(pid: 10, startTime: 1, cpuTimeTicks: 100, footprint: 0),
         11: RawProcessSample(pid: 11, startTime: 2, cpuTimeTicks: 200, footprint: 0),
@@ -91,6 +92,7 @@ struct SystemStatsSamplerTests {
     )
     let current = ProcessSampleBatch(
       timestamp: 1_100,
+      absoluteTimestamp: 1_100,
       samples: [
         10: RawProcessSample(pid: 10, startTime: 1, cpuTimeTicks: 120, footprint: 0),
         11: RawProcessSample(pid: 11, startTime: 2, cpuTimeTicks: 230, footprint: 0),
@@ -132,6 +134,65 @@ struct SystemStatsSamplerTests {
   }
 
   @Test
+  func countsNewProcessLifetimesOnlyWhenTheirStartIsInTheSampleWindow() {
+    func sample(_ pid: Int32, start: UInt64) -> RawProcessSample {
+      RawProcessSample(
+        pid: pid, startTime: start, cpuTimeTicks: 25_000_000, footprint: 0,
+        energyNanojoules: 500_000_000, diskReadBytes: 100, diskWriteBytes: 200
+      )
+    }
+
+    let previous = ProcessSampleBatch(
+      timestamp: 1_000_000_000,
+      absoluteTimestamp: 100_000_000,
+      samples: [
+        2: sample(2, start: 50_000_000),
+        6: sample(6, start: 50_000_000),
+      ]
+    )
+    let current = ProcessSampleBatch(
+      timestamp: 2_000_000_000,
+      absoluteTimestamp: 350_000_000,
+      samples: [
+        1: sample(1, start: 150_000_000),
+        2: sample(2, start: 250_000_000),  // Reused PID with a new lifetime.
+        3: sample(3, start: 90_000_000),  // Already alive when the first snapshot missed it.
+        4: sample(4, start: 100_000_000),
+        5: sample(5, start: 360_000_000),
+      ]
+    )
+    let resolve: (Int32) -> ProcessIdentity? = {
+      ProcessIdentity(name: String($0), bundlePath: nil)
+    }
+
+    let cpu = rankCPUApplications(
+      previous: previous, current: current, limit: 10,
+      timebase: MachTimebase(numerator: 4, denominator: 1), resolveIdentity: resolve
+    )
+    #expect(
+      cpu == [
+        AppCPUUsage(name: "1", bundlePath: nil, percent: 10),
+        AppCPUUsage(name: "2", bundlePath: nil, percent: 10),
+      ])
+
+    let energy = rankEnergyApplications(
+      previous: previous, current: current, limit: 10, resolveIdentity: resolve)
+    #expect(
+      energy == [
+        AppEnergyUsage(name: "1", bundlePath: nil, watts: 0.5),
+        AppEnergyUsage(name: "2", bundlePath: nil, watts: 0.5),
+      ])
+
+    let storage = rankStorageApplications(
+      previous: previous, current: current, limit: 10, resolveIdentity: resolve)
+    #expect(
+      storage == [
+        AppStorageUsage(name: "1", bundlePath: nil, readBytesPerSecond: 100, writeBytesPerSecond: 200),
+        AppStorageUsage(name: "2", bundlePath: nil, readBytesPerSecond: 100, writeBytesPerSecond: 200),
+      ])
+  }
+
+  @Test
   func ranksAndAggregatesApplicationMemory() {
     let samples: [Int32: RawProcessSample] = [
       10: RawProcessSample(pid: 10, startTime: 1, cpuTimeTicks: 0, footprint: 300),
@@ -166,6 +227,7 @@ struct SystemStatsSamplerTests {
   func ranksAndAggregatesApplicationEnergy() {
     let previous = ProcessSampleBatch(
       timestamp: 1_000_000_000,
+      absoluteTimestamp: 1_000_000_000,
       samples: [
         10: RawProcessSample(
           pid: 10,
@@ -192,6 +254,7 @@ struct SystemStatsSamplerTests {
     )
     let current = ProcessSampleBatch(
       timestamp: 2_000_000_000,
+      absoluteTimestamp: 2_000_000_000,
       samples: [
         10: RawProcessSample(
           pid: 10,
@@ -248,6 +311,7 @@ struct SystemStatsSamplerTests {
   func ranksAndAggregatesApplicationStorageActivity() {
     let previous = ProcessSampleBatch(
       timestamp: 1_000_000_000,
+      absoluteTimestamp: 1_000_000_000,
       samples: [
         10: RawProcessSample(
           pid: 10,
@@ -277,6 +341,7 @@ struct SystemStatsSamplerTests {
     )
     let current = ProcessSampleBatch(
       timestamp: 2_000_000_000,
+      absoluteTimestamp: 2_000_000_000,
       samples: [
         10: RawProcessSample(
           pid: 10,
@@ -350,12 +415,12 @@ struct SystemStatsSamplerTests {
   @Test
   func parsesAndAggregatesFinalNetworkDelta() throws {
     let output = """
-      ,bytes_in,bytes_out,
-      Browser.10,9000,8000,
-      ,bytes_in,bytes_out,
-      Browser.10,500,20,
-      Browser Helper.11,250,30,
-      "Odd, Name.12",100,50,
+      time,,bytes_in,bytes_out,
+      10:00:00.500000,Browser.10,9000,8000,
+      time,,bytes_in,bytes_out,
+      10:00:02.000000,Browser.10,750,30,
+      10:00:02.000024,Browser Helper.11,375,45,
+      10:00:02.000031,"Odd, Name.12",150,75,
       """
     let samples = try #require(NetTopOutputParser.parseFinalDeltaBlock(output))
 

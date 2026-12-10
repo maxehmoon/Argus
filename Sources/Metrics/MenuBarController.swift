@@ -2,11 +2,13 @@ import AppKit
 import IOKit.ps
 import MetricsCore
 import Network
+import os
 
 @MainActor
 final class MenuBarController: NSObject, NSMenuDelegate {
   private static let applicationLimit = 15
   private static let minimumHistoryInterval = Duration.milliseconds(750)
+  private static let signposter = OSSignposter(subsystem: "com.maxmoon.argus", category: "Sampling")
 
   private struct HistoryPoint {
     let capturedAt: ContinuousClock.Instant
@@ -51,7 +53,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
   private var detailGenerations: [WidgetKind: UInt] = [:]
   private var openMenus: Set<WidgetKind> = []
   private var historyPoints: [WidgetKind: [HistoryPoint]] = [:]
-  private var iconCache: [String: NSImage] = [:]
+  private let iconCache: NSCache<NSString, NSImage> = {
+    let cache = NSCache<NSString, NSImage>()
+    cache.countLimit = 128
+    return cache
+  }()
   private var batteryStatusSymbolName: String?
   private var networkStatusRates: (received: String, sent: String)?
   private var cpuHardwareStats: CPUHardwareStats?
@@ -60,7 +66,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
   private var consecutiveHighCPUSamples = 0
   private var isCPUHighlighted = false
   private var publicIPValue = "Checking…"
-  private var publicIPAddress: String?
+  private var publicIPGeneration: UInt = 0
 
   init(
     preferences: WidgetPreferences,
@@ -78,7 +84,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
       statusItems[kind] = makeStatusItem(for: kind)
     }
     reconcileWidgetVisibility()
-    startPowerSourceMonitoring()
     startNetworkMonitoring()
     NSWorkspace.shared.notificationCenter.addObserver(
       self, selector: #selector(updateMotion),
@@ -94,6 +99,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     preferences.onEnabledWidgetsChange = { [weak self] _ in
       self?.reconcileWidgetVisibility()
+      self?.startTimer()
       self?.refresh()
     }
     preferences.onRefreshRateChange = { [weak self] _ in
@@ -110,20 +116,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
   }
 
   private func startTimer() {
+    let interval = openMenus.isEmpty ? preferences.refreshRate.interval : 1
+    guard timer?.timeInterval != interval else { return }
     timer?.invalidate()
-    let timer = Timer(
-      fireAt: Date(timeIntervalSinceNow: 1),
-      interval: preferences.refreshRate.interval,
-      target: self,
-      selector: #selector(refresh),
-      userInfo: nil,
-      repeats: true
-    )
-    timer.tolerance = min(0.5, preferences.refreshRate.interval * 0.15)
-    // A status menu presents in event-tracking mode. Keeping this timer in the
-    // default mode avoids relaying out menu-bar items beneath an open menu.
-    RunLoop.main.add(timer, forMode: .default)
-    self.timer = timer
+    timer = scheduleSystemRefresh(every: interval) { [weak self] in self?.refresh() }
   }
 
   private func reconcileWidgetVisibility() {
@@ -149,8 +145,16 @@ final class MenuBarController: NSObject, NSMenuDelegate {
       if kind == .cpu {
         consecutiveHighCPUSamples = 0
         isCPUHighlighted = false
+      } else if kind == .network, statusItems[kind] != nil {
+        invalidatePublicIP()
       }
       removeStatusItem(for: kind)
+    }
+    if preferences.isEnabled(.battery) {
+      startPowerSourceMonitoring()
+    } else {
+      stopPowerSourceMonitoring()
+      sampler.invalidateBatteryCache()
     }
   }
 
@@ -184,8 +188,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     for task in detailTasks.values {
       task.cancel()
     }
-    publicIPLookupTask?.cancel()
-    publicIPLookupTask = nil
+    invalidatePublicIP()
     detailTasks.removeAll(keepingCapacity: false)
     detailGenerations.removeAll(keepingCapacity: false)
 
@@ -197,7 +200,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     menuKinds.removeAll(keepingCapacity: false)
     openMenus.removeAll(keepingCapacity: false)
     historyPoints.removeAll(keepingCapacity: false)
-    iconCache.removeAll(keepingCapacity: false)
+    iconCache.removeAllObjects()
     networkStatusRates = nil
     latestSnapshot = nil
     consecutiveHighCPUSamples = 0
@@ -212,10 +215,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     if kind == .cpu {
       cpuHardwareStats = nil
     }
-    sampleSystemStats(
-      forOpenMenu: kind,
-      preserveLatestNetworkRates: true
-    )
+    updateOpenMenu(for: kind)
+    startTimer()
     showLoading(for: kind)
     if kind == .network, preferences.showPublicIP {
       refreshPublicIP()
@@ -239,9 +240,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     sampler.invalidateNetworkIdentityCache()
     if preferences.isEnabled(.network) {
       refresh()
-      if openMenus.contains(.network), let snapshot = latestSnapshot {
-        showWidgetDetails(for: .network, snapshot: snapshot)
-      }
     }
   }
 
@@ -254,12 +252,29 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     presentations[kind]?.list.setAnimationsActive(false)
     detailGenerations[kind, default: 0] &+= 1
     detailTasks.removeValue(forKey: kind)?.cancel()
+    startTimer()
+    if openMenus.isEmpty, let snapshot = latestSnapshot {
+      publishStatusItems(snapshot)
+    }
   }
 
-  @objc
   private func refresh() {
+    let interval = Self.signposter.beginInterval("System refresh")
+    defer { Self.signposter.endInterval("System refresh", interval) }
     autoreleasepool {
-      applySystemSnapshot(sampler.sample(options: sampleOptions))
+      var options = sampleOptions
+      if openMenus.contains(.cpu) { options.insert(.load) }
+      if openMenus.contains(.memory) { options.insert(.swap) }
+      if openMenus.contains(.battery) { sampler.invalidateBatteryCache() }
+
+      let snapshot = sampler.sample(options: options)
+      latestSnapshot = snapshot
+      recordHistory(from: snapshot)
+      if preferences.isEnabled(.cpu) { updateCPUHighlight(for: snapshot.cpuPercent) }
+
+      // Status items can change width. Defer their updates during menu tracking.
+      if openMenus.isEmpty { publishStatusItems(snapshot) }
+      for kind in openMenus { updateOpenMenu(for: kind) }
     }
   }
 
@@ -405,7 +420,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     let storageCapacity: StorageCapacityView?
     if kind == .storage {
       let capacity = StorageCapacityView()
-      menu.addItem(viewItem(MenuSectionHeaderView(title: "System Volume")))
+      menu.addItem(viewItem(MenuSectionHeaderView(title: "Startup Storage")))
       menu.addItem(viewItem(capacity))
       storageCapacity = capacity
     } else {
@@ -433,6 +448,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
       accessibilityDescription: nil
     )
     menu.addItem(settingsItem)
+    menu.addItem(
+      withTitle: "Quit Argus", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"
+    ).target = NSApp
 
     return MenuPresentation(
       menu: menu,
@@ -566,7 +584,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             detailGenerations[kind] == generation
           else { break }
           cpuHardwareStats = hardwareStats
-          sampleSystemStats(forOpenMenu: kind)
+          if let snapshot = latestSnapshot { showWidgetDetails(for: kind, snapshot: snapshot) }
           showCPUApplications(usages)
         case .memory:
           let usages = await processSampler.topMemoryApplications(
@@ -577,7 +595,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             openMenus.contains(kind),
             detailGenerations[kind] == generation
           else { break }
-          sampleSystemStats(forOpenMenu: kind)
           showMemoryApplications(usages)
         case .network:
           let usages = await networkProcessSampler.topApplications(
@@ -588,7 +605,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             openMenus.contains(kind),
             detailGenerations[kind] == generation
           else { break }
-          sampleSystemStats(forOpenMenu: kind)
           showNetworkApplications(usages)
         case .battery:
           let usages = await processSampler.topEnergyApplications(
@@ -599,7 +615,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             openMenus.contains(kind),
             detailGenerations[kind] == generation
           else { break }
-          sampleSystemStats(forOpenMenu: kind)
           showBatteryEnergyApplications(usages)
         case .storage:
           let usages = await processSampler.topStorageApplications(
@@ -610,7 +625,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             openMenus.contains(kind),
             detailGenerations[kind] == generation
           else { break }
-          sampleSystemStats(forOpenMenu: kind)
           showStorageApplications(usages)
         }
         do {
@@ -633,7 +647,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
       showEmptyState("Application CPU data unavailable", in: list)
       return
     }
-    presentation.section.update(title: "Top Applications")
     let processorCount = Double(max(1, ProcessInfo.processInfo.activeProcessorCount))
     let applicationRows = usages.map { usage in
       let systemWidePercent = usage.percent / processorCount
@@ -751,7 +764,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
       showEmptyState("Application disk data unavailable", in: list)
       return
     }
-    presentation.section.update(title: "Application Disk I/O")
     let applicationRows = usages.map { usage in
       let value =
         "↓\(StatsFormatter.rate(usage.readBytesPerSecond))  "
@@ -790,8 +802,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     snapshot: StatsSnapshot
   ) {
     guard let presentation = presentations[kind] else { return }
-    presentation.section.update(title: kind.sectionTitle)
-
     switch kind {
     case .cpu:
       guard let list = presentation.detailsList else { return }
@@ -803,6 +813,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             StatsFormatter.temperature
           ) ?? "–",
           symbol: "thermometer.medium"
+        ),
+        detailItem(
+          id: "cpu:thermal-state",
+          name: "System Thermal State",
+          value: thermalStateTitle(ProcessInfo.processInfo.thermalState),
+          symbol: "thermometer.variable"
         ),
         detailItem(
           id: "cpu:frequency",
@@ -999,7 +1015,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         return
       }
       capacity.update(
-        volumeName: storage.volumeName ?? "System Volume",
+        volumeName: storage.volumeName ?? "Startup Storage",
         usedText: StatsFormatter.memory(storage.usedBytes),
         freeText: StatsFormatter.memory(storage.freeBytes),
         usedFraction: storage.usedPercent / 100
@@ -1112,6 +1128,16 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
   }
 
+  private func thermalStateTitle(_ state: ProcessInfo.ThermalState) -> String {
+    switch state {
+    case .nominal: "Nominal"
+    case .fair: "Fair"
+    case .serious: "Serious"
+    case .critical: "Critical"
+    @unknown default: "–"
+    }
+  }
+
   private func memoryPressureColor(_ level: MemoryPressureLevel) -> NSColor {
     switch level {
     case .normal: .systemGreen
@@ -1204,43 +1230,19 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
   private func icon(for bundlePath: String?) -> NSImage? {
     guard let bundlePath else { return nil }
-    if let cached = iconCache[bundlePath] {
+    let key = bundlePath as NSString
+    if let cached = iconCache.object(forKey: key) {
       return cached
     }
 
     let image = NSWorkspace.shared.icon(forFile: bundlePath)
-    iconCache[bundlePath] = image
+    iconCache.setObject(image, forKey: key)
     return image
   }
 
-  private func sampleSystemStats(
-    forOpenMenu kind: WidgetKind,
-    preserveLatestNetworkRates: Bool = false
-  ) {
-    autoreleasepool {
-      if preserveLatestNetworkRates,
-        kind == .network,
-        let snapshot = latestSnapshot
-      {
-        updateSummary(for: kind)
-        showWidgetDetails(for: kind, snapshot: snapshot)
-        return
-      }
-
-      if kind == .battery {
-        sampler.invalidateBatteryCache()
-      }
-      var options = sampleOptions
-      if kind == .cpu {
-        options.insert(.load)
-      } else if kind == .memory {
-        options.insert(.swap)
-      }
-      let snapshot = sampler.sample(options: options)
-      applySystemSnapshot(snapshot)
-      updateSummary(for: kind)
-      showWidgetDetails(for: kind, snapshot: snapshot)
-    }
+  private func updateOpenMenu(for kind: WidgetKind) {
+    updateSummary(for: kind)
+    if let snapshot = latestSnapshot { showWidgetDetails(for: kind, snapshot: snapshot) }
   }
 
   private func startPowerSourceMonitoring() {
@@ -1294,48 +1296,34 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
   private func networkPathDidChange(isConnected: Bool) {
     sampler.updateNetworkConnection(isConnected: isConnected)
-    publicIPLookupTask?.cancel()
-    publicIPLookupTask = nil
-    publicIPAddress = nil
-    publicIPValue = "Checking…"
-
-    Task { [weak self] in
-      guard let self else { return }
-      await publicIPLookup.invalidate()
-      guard preferences.isEnabled(.network) else { return }
-      refresh()
-      if openMenus.contains(.network), preferences.showPublicIP {
-        refreshPublicIP()
-      }
-    }
+    invalidatePublicIP()
+    guard preferences.isEnabled(.network) else { return }
+    refresh()
+    if openMenus.contains(.network) { refreshPublicIP() }
   }
 
   private func publicIPPreferenceDidChange(_ isEnabled: Bool) {
+    invalidatePublicIP()
+    guard openMenus.contains(.network) else { return }
+    if let snapshot = latestSnapshot { showWidgetDetails(for: .network, snapshot: snapshot) }
+    if isEnabled { refreshPublicIP() }
+  }
+
+  private func invalidatePublicIP() {
+    publicIPGeneration += 1
     publicIPLookupTask?.cancel()
     publicIPLookupTask = nil
-    publicIPAddress = nil
     publicIPValue = "Checking…"
-
-    Task { [weak self] in
-      guard let self else { return }
-      await publicIPLookup.invalidate()
-      guard openMenus.contains(.network), let snapshot = latestSnapshot else {
-        return
-      }
-      showWidgetDetails(for: .network, snapshot: snapshot)
-      if isEnabled {
-        refreshPublicIP()
-      }
+    let generation = publicIPGeneration
+    Task { [publicIPLookup] in
+      await publicIPLookup.invalidate(before: generation)
     }
   }
 
   private func powerSourceDidChange() {
+    guard preferences.isEnabled(.battery) else { return }
     sampler.invalidateBatteryCache()
-    if openMenus.contains(.battery) {
-      sampleSystemStats(forOpenMenu: .battery)
-    } else {
-      refresh()
-    }
+    refresh()
   }
 
   private func refreshPublicIP() {
@@ -1345,19 +1333,18 @@ final class MenuBarController: NSObject, NSMenuDelegate {
       publicIPValue = "Checking…"
     }
 
+    let generation = publicIPGeneration
     publicIPLookupTask = Task { [weak self] in
       guard let self else { return }
-      let result = await publicIPLookup.fetch()
-      guard !Task.isCancelled else { return }
+      let result = await publicIPLookup.fetch(generation: generation)
+      guard !Task.isCancelled, generation == publicIPGeneration else { return }
 
       if let result {
-        publicIPAddress = result.ipAddress
         let flag = StatsFormatter.countryFlag(countryCode: result.countryCode)
         publicIPValue = [flag, result.ipAddress]
           .compactMap { $0 }
           .joined(separator: " ")
       } else {
-        publicIPAddress = nil
         publicIPValue = "Unavailable"
       }
       publicIPLookupTask = nil
@@ -1368,12 +1355,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
   }
 
-  private func applySystemSnapshot(_ snapshot: StatsSnapshot) {
-    latestSnapshot = snapshot
-    recordHistory(from: snapshot)
-
+  private func publishStatusItems(_ snapshot: StatsSnapshot) {
     if preferences.isEnabled(.cpu) {
-      updateCPUHighlight(for: snapshot.cpuPercent)
       setTitle(
         StatsFormatter.percentage(snapshot.cpuPercent),
         for: .cpu,
@@ -1571,7 +1554,21 @@ final class MenuBarController: NSObject, NSMenuDelegate {
   }
 }
 
-private actor PublicIPLookup {
+@MainActor
+func scheduleSystemRefresh(
+  every interval: TimeInterval, firstFireAfter delay: TimeInterval = 1,
+  refresh: @escaping @MainActor @Sendable () -> Void
+) -> Timer {
+  let timer = Timer(fire: Date(timeIntervalSinceNow: delay), interval: interval, repeats: true) { _ in
+    MainActor.assumeIsolated { refresh() }
+  }
+  timer.tolerance = min(0.5, interval * 0.15)
+  RunLoop.main.add(timer, forMode: .default)
+  RunLoop.main.add(timer, forMode: .eventTracking)
+  return timer
+}
+
+actor PublicIPLookup {
   struct Result: Sendable {
     let ipAddress: String
     let countryCode: String
@@ -1598,18 +1595,31 @@ private actor PublicIPLookup {
     let ip: String
   }
 
-  private let session: URLSession
-  private var cachedResult: (value: Result, expiresAt: Date)?
+  private let request: @Sendable (URL) async -> Data?
+  private var cachedResult: (value: Result, expiresAt: ContinuousClock.Instant)?
+  private var generation: UInt = 0
 
   init() {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.timeoutIntervalForRequest = 5
     configuration.timeoutIntervalForResource = 5
-    session = URLSession(configuration: configuration)
+    let session = URLSession(configuration: configuration)
+    self.init { url in
+      guard let (data, response) = try? await session.data(from: url),
+        (response as? HTTPURLResponse)?.statusCode == 200
+      else { return nil }
+      return data
+    }
   }
 
-  func fetch() async -> Result? {
-    if let cachedResult, cachedResult.expiresAt > Date() {
+  init(request: @escaping @Sendable (URL) async -> Data?) {
+    self.request = request
+  }
+
+  func fetch(generation: UInt) async -> Result? {
+    guard !Task.isCancelled, generation >= self.generation else { return nil }
+    invalidate(before: generation)
+    if let cachedResult, cachedResult.expiresAt > .now {
       return cachedResult.value
     }
 
@@ -1621,11 +1631,11 @@ private actor PublicIPLookup {
         ipAddress: response.ip,
         countryCode: response.countryCode
       )
-    } else if let response: CountryResponse = await response(
+    } else if isCurrent(generation), let response: CountryResponse = await response(
       from: "https://api.country.is/"
     ) {
       result = Result(ipAddress: response.ip, countryCode: response.country)
-    } else if let response: IPResponse = await response(
+    } else if isCurrent(generation), let response: IPResponse = await response(
       from: "https://api.ipify.org?format=json"
     ) {
       result = Result(ipAddress: response.ip, countryCode: "")
@@ -1633,29 +1643,27 @@ private actor PublicIPLookup {
       result = nil
     }
 
+    guard isCurrent(generation) else { return nil }
     if let result {
-      cachedResult = (result, Date().addingTimeInterval(30 * 60))
+      cachedResult = (result, .now.advanced(by: .seconds(30 * 60)))
     }
     return result
   }
 
-  func invalidate() {
+  func invalidate(before generation: UInt) {
+    guard generation > self.generation else { return }
+    self.generation = generation
     cachedResult = nil
+  }
+
+  private func isCurrent(_ generation: UInt) -> Bool {
+    !Task.isCancelled && generation == self.generation
   }
 
   private func response<Value: Decodable>(
     from urlString: String
   ) async -> Value? {
-    guard let url = URL(string: urlString) else { return nil }
-    do {
-      let (data, response) = try await session.data(from: url)
-      guard
-        let httpResponse = response as? HTTPURLResponse,
-        httpResponse.statusCode == 200
-      else { return nil }
-      return try JSONDecoder().decode(Value.self, from: data)
-    } catch {
-      return nil
-    }
+    guard let url = URL(string: urlString), let data = await request(url) else { return nil }
+    return try? JSONDecoder().decode(Value.self, from: data)
   }
 }

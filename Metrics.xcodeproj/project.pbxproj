@@ -26,13 +26,13 @@
 		A00000000000000000000011 /* Settings.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000013 /* Settings.swift */; };
 		A00000000000000000000012 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000014 /* PrivacyInfo.xcprivacy */; };
 		A00000000000000000000013 /* CPUHardwareSampler.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000015 /* CPUHardwareSampler.swift */; };
-		A00000000000000000000014 /* WidgetPreferences.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000012 /* WidgetPreferences.swift */; };
 		A00000000000000000000015 /* WidgetPreferencesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000016 /* WidgetPreferencesTests.swift */; };
-		A00000000000000000000016 /* libMetricsCore.a in Frameworks */ = {isa = PBXBuildFile; fileRef = B0000000000000000000000A /* libMetricsCore.a */; };
 		A00000000000000000000017 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = 700000000000000000000001 /* Sparkle */; };
 		A00000000000000000000018 /* ResourceHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000018 /* ResourceHistory.swift */; };
 		A00000000000000000000019 /* WiFiNamePermission.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000019 /* WiFiNamePermission.swift */; };
 		A0000000000000000000001A /* MonitorAccuracyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000001A /* MonitorAccuracyTests.swift */; };
+		A00000000000000000000020 /* CPUHardwareSamplerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000020 /* CPUHardwareSamplerTests.swift */; };
+		A00000000000000000000021 /* MonitoringTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000021 /* MonitoringTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -54,8 +54,8 @@
 			isa = PBXContainerItemProxy;
 			containerPortal = D00000000000000000000001 /* Project object */;
 			proxyType = 1;
-			remoteGlobalIDString = E00000000000000000000001;
-			remoteInfo = MetricsCore;
+			remoteGlobalIDString = E00000000000000000000002;
+			remoteInfo = Metrics;
 		};
 /* End PBXContainerItemProxy section */
 
@@ -86,6 +86,8 @@
 		B00000000000000000000018 /* ResourceHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResourceHistory.swift; sourceTree = "<group>"; };
 		B00000000000000000000019 /* WiFiNamePermission.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WiFiNamePermission.swift; sourceTree = "<group>"; };
 		B0000000000000000000001A /* MonitorAccuracyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MonitorAccuracyTests.swift; sourceTree = "<group>"; };
+		B00000000000000000000020 /* CPUHardwareSamplerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CPUHardwareSamplerTests.swift; sourceTree = "<group>"; };
+		B00000000000000000000021 /* MonitoringTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MonitoringTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -105,7 +107,7 @@
 		F00000000000000000000004 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
-			files = (A00000000000000000000016 /* libMetricsCore.a in Frameworks */,);
+			files = ();
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXFrameworksBuildPhase section */
@@ -125,8 +127,8 @@
 		100000000000000000000003 /* Metrics */ = {isa = PBXGroup; children = (B00000000000000000000004, B00000000000000000000005, B00000000000000000000006, B00000000000000000000010, B00000000000000000000012, B00000000000000000000013, B00000000000000000000019,); path = Metrics; sourceTree = "<group>"; };
 		100000000000000000000004 /* MetricsCore */ = {isa = PBXGroup; children = (B00000000000000000000001, B00000000000000000000002, B00000000000000000000003, B0000000000000000000000E, B0000000000000000000000F, B00000000000000000000011, B00000000000000000000015, B00000000000000000000018,); path = MetricsCore; sourceTree = "<group>"; };
 		100000000000000000000005 /* Tests */ = {isa = PBXGroup; children = (100000000000000000000006 /* MetricsCoreTests */, 100000000000000000000009 /* ArgusTests */,); path = Tests; sourceTree = "<group>"; };
-		100000000000000000000006 /* MetricsCoreTests */ = {isa = PBXGroup; children = (B00000000000000000000008, B00000000000000000000009, B0000000000000000000001A,); path = MetricsCoreTests; sourceTree = "<group>"; };
-		100000000000000000000009 /* ArgusTests */ = {isa = PBXGroup; children = (B00000000000000000000016,); path = ArgusTests; sourceTree = "<group>"; };
+		100000000000000000000006 /* MetricsCoreTests */ = {isa = PBXGroup; children = (B00000000000000000000008, B00000000000000000000009, B0000000000000000000001A, B00000000000000000000020,); path = MetricsCoreTests; sourceTree = "<group>"; };
+		100000000000000000000009 /* ArgusTests */ = {isa = PBXGroup; children = (B00000000000000000000016, B00000000000000000000021,); path = ArgusTests; sourceTree = "<group>"; };
 		100000000000000000000007 /* Resources */ = {isa = PBXGroup; children = (B00000000000000000000007, B0000000000000000000000D, B00000000000000000000014,); path = Resources; sourceTree = "<group>"; };
 		100000000000000000000008 /* Products */ = {isa = PBXGroup; children = (B0000000000000000000000A, B0000000000000000000000B, B0000000000000000000000C, B00000000000000000000017,); name = Products; sourceTree = "<group>"; };
 /* End PBXGroup section */
@@ -190,7 +192,7 @@
 					E00000000000000000000001 = {CreatedOnToolsVersion = 26.6;};
 					E00000000000000000000002 = {CreatedOnToolsVersion = 26.6;};
 					E00000000000000000000003 = {CreatedOnToolsVersion = 26.6; TestTargetID = E00000000000000000000001;};
-					E00000000000000000000004 = {CreatedOnToolsVersion = 26.6; TestTargetID = E00000000000000000000001;};
+					E00000000000000000000004 = {CreatedOnToolsVersion = 26.6; TestTargetID = E00000000000000000000002;};
 				};
 			};
 			buildConfigurationList = 200000000000000000000004;
@@ -214,14 +216,14 @@
 /* Begin PBXSourcesBuildPhase section */
 		300000000000000000000001 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000001, A00000000000000000000002, A00000000000000000000003, A0000000000000000000000C, A0000000000000000000000D, A0000000000000000000000F, A00000000000000000000013, A00000000000000000000018,); runOnlyForDeploymentPostprocessing = 0; };
 		300000000000000000000002 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000004, A00000000000000000000005, A00000000000000000000006, A0000000000000000000000E, A00000000000000000000010, A00000000000000000000011, A00000000000000000000019,); runOnlyForDeploymentPostprocessing = 0; };
-		300000000000000000000003 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000008, A00000000000000000000009, A0000000000000000000001A,); runOnlyForDeploymentPostprocessing = 0; };
-		300000000000000000000004 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000014, A00000000000000000000015,); runOnlyForDeploymentPostprocessing = 0; };
+		300000000000000000000003 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000008, A00000000000000000000009, A0000000000000000000001A, A00000000000000000000020,); runOnlyForDeploymentPostprocessing = 0; };
+		300000000000000000000004 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000015, A00000000000000000000021,); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
 		500000000000000000000001 /* PBXTargetDependency */ = {isa = PBXTargetDependency; target = E00000000000000000000001 /* MetricsCore */; targetProxy = C00000000000000000000001; };
 		500000000000000000000002 /* PBXTargetDependency */ = {isa = PBXTargetDependency; target = E00000000000000000000001 /* MetricsCore */; targetProxy = C00000000000000000000002; };
-		500000000000000000000003 /* PBXTargetDependency */ = {isa = PBXTargetDependency; target = E00000000000000000000001 /* MetricsCore */; targetProxy = C00000000000000000000003; };
+		500000000000000000000003 /* PBXTargetDependency */ = {isa = PBXTargetDependency; target = E00000000000000000000002 /* Metrics */; targetProxy = C00000000000000000000003; };
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
@@ -233,8 +235,8 @@
 		600000000000000000000006 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; MACOSX_DEPLOYMENT_TARGET = 14.0; PRODUCT_BUNDLE_IDENTIFIER = com.maxmoon.argus.core-tests; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_COMPILATION_MODE = wholemodule; SWIFT_OPTIMIZATION_LEVEL = "-O";}; name = Release;};
 		600000000000000000000007 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {ALWAYS_SEARCH_USER_PATHS = NO; CLANG_ENABLE_MODULES = YES; CLANG_ENABLE_OBJC_ARC = YES; DEBUG_INFORMATION_FORMAT = dwarf; ENABLE_TESTABILITY = YES; GCC_OPTIMIZATION_LEVEL = 0; MACOSX_DEPLOYMENT_TARGET = 13.0; ONLY_ACTIVE_ARCH = YES; SDKROOT = macosx; SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG; SWIFT_VERSION = 6.0;}; name = Debug;};
 		600000000000000000000008 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {ALWAYS_SEARCH_USER_PATHS = NO; CLANG_ENABLE_MODULES = YES; CLANG_ENABLE_OBJC_ARC = YES; DEAD_CODE_STRIPPING = YES; DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym"; LLVM_LTO = YES_THIN; MACOSX_DEPLOYMENT_TARGET = 13.0; SDKROOT = macosx; SWIFT_COMPILATION_MODE = wholemodule; SWIFT_VERSION = 6.0;}; name = Release;};
-		600000000000000000000009 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; MACOSX_DEPLOYMENT_TARGET = 14.0; PRODUCT_BUNDLE_IDENTIFIER = com.maxmoon.argus.tests; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_OPTIMIZATION_LEVEL = "-Onone";}; name = Debug;};
-		60000000000000000000000A /* Release */ = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; MACOSX_DEPLOYMENT_TARGET = 14.0; PRODUCT_BUNDLE_IDENTIFIER = com.maxmoon.argus.tests; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_COMPILATION_MODE = wholemodule; SWIFT_OPTIMIZATION_LEVEL = "-O";}; name = Release;};
+		600000000000000000000009 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {BUNDLE_LOADER = "$(TEST_HOST)"; CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; MACOSX_DEPLOYMENT_TARGET = 14.0; PRODUCT_BUNDLE_IDENTIFIER = com.maxmoon.argus.tests; PRODUCT_NAME = "$(TARGET_NAME)"; TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Argus.app/Contents/MacOS/Argus"; SWIFT_OPTIMIZATION_LEVEL = "-Onone";}; name = Debug;};
+		60000000000000000000000A /* Release */ = {isa = XCBuildConfiguration; buildSettings = {BUNDLE_LOADER = "$(TEST_HOST)"; CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; MACOSX_DEPLOYMENT_TARGET = 14.0; PRODUCT_BUNDLE_IDENTIFIER = com.maxmoon.argus.tests; PRODUCT_NAME = "$(TARGET_NAME)"; TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Argus.app/Contents/MacOS/Argus"; SWIFT_COMPILATION_MODE = wholemodule; SWIFT_OPTIMIZATION_LEVEL = "-O";}; name = Release;};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -249,7 +251,7 @@
 		800000000000000000000001 /* XCRemoteSwiftPackageReference "Sparkle" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/sparkle-project/Sparkle";
-			requirement = {kind = upToNextMajorVersion; minimumVersion = 2.9.4;};
+			requirement = {kind = upToNextMajorVersion; minimumVersion = 2.10.1;};
 		};
 /* End XCRemoteSwiftPackageReference section */
 

@@ -26,7 +26,6 @@ private struct NetworkSample {
 }
 
 public final class SystemStatsSampler {
-  private static let minimumRouteBufferSize = 64 * 1_024
   private static let routeBufferHeadroom = 4 * 1_024
 
   private let hostPort: mach_port_t
@@ -39,15 +38,13 @@ public final class SystemStatsSampler {
   private var previousCPU: CPUTicks?
   private var previousCPUTime: UInt64?
   private var networkIsConnected: Bool?
-  private var currentInterfaces: [String: IOCounters] = [:]
-  private var networkRates = CounterRateSampler<String>()
+  private var currentInterfaces: [NetworkInterfaceIdentifier: IOCounters] = [:]
+  private var networkRates = CounterRateSampler<NetworkInterfaceIdentifier>()
   private var storageRates = CounterRateSampler<UInt64>()
-  private var sampledInterfaceName: String?
   private var physicalStorageDevices: [UInt64: Bool] = [:]
 
   private var routeMIB: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
-  private var routeBuffer: UnsafeMutableRawPointer
-  private var routeBufferSize: Int
+  private var routeBuffer: [UInt8] = []
 
   var sampledNetworkInterfaceCount: Int {
     currentInterfaces.count
@@ -71,31 +68,20 @@ public final class SystemStatsSampler {
       timebaseNumerator = 1
       timebaseDenominator = 1
     }
-
-    let requestedSize = Self.requiredRouteBufferSize() ?? 0
-    routeBufferSize = max(
-      Self.minimumRouteBufferSize,
-      requestedSize + Self.routeBufferHeadroom
-    )
-    routeBuffer = UnsafeMutableRawPointer.allocate(
-      byteCount: routeBufferSize,
-      alignment: MemoryLayout<if_msghdr2>.alignment
-    )
-
-    currentInterfaces.reserveCapacity(1)
   }
 
   deinit {
-    routeBuffer.deallocate()
     mach_port_deallocate(mach_task_self_, hostPort)
   }
 
   public func sample(options: SystemSampleOptions = .all) -> StatsSnapshot {
     if !options.contains(.cpu) { previousCPU = nil; previousCPUTime = nil }
-    if !options.contains(.network) { networkRates = CounterRateSampler() }
+    if !options.contains(.network) {
+      currentInterfaces.removeAll(keepingCapacity: true)
+      networkRates = CounterRateSampler()
+    }
     if !options.contains(.storage) { storageRates = CounterRateSampler() }
     let networkIdentity = options.contains(.network) ? additionalSampler.networkIdentity() : nil
-    sampledInterfaceName = networkIdentity?.name
     let now = mach_continuous_time()
     let cpu =
       options.contains(.cpu)
@@ -107,7 +93,7 @@ public final class SystemStatsSampler {
       : MemorySample(usedBytes: nil, breakdown: nil)
     let network =
       options.contains(.network)
-      ? sampleNetwork(at: now)
+      ? sampleNetwork(interfaceName: networkIdentity?.name, at: now)
       : NetworkSample(
         rate: nil,
         totalReceivedBytes: nil,
@@ -273,12 +259,16 @@ public final class SystemStatsSampler {
     Double(ticks) * Double(timebaseNumerator) / Double(timebaseDenominator) / 1_000_000_000
   }
 
-  private func sampleNetwork(at now: UInt64) -> NetworkSample {
+  private func sampleNetwork(interfaceName: String?, at now: UInt64) -> NetworkSample {
     currentInterfaces.removeAll(keepingCapacity: true)
-    let succeeded = readCurrentInterfaces()
-    let counters = succeeded ? currentInterfaces : nil
-    let rate = networkRates.sample(counters, at: seconds(now))
-    let totals = succeeded ? currentInterfaces.values.first : nil
+    if let interfaceName {
+      let index = if_nametoindex(interfaceName)
+      if index != 0, let counters = readInterfaceCounters(index: index) {
+        currentInterfaces[NetworkInterfaceIdentifier(name: interfaceName, index: index)] = counters
+      }
+    }
+    let rate = networkRates.sample(currentInterfaces, at: seconds(now))
+    let totals = currentInterfaces.values.first
     return NetworkSample(
       rate: rate,
       totalReceivedBytes: totals?.first,
@@ -324,6 +314,7 @@ public final class SystemStatsSampler {
             kCFAllocatorDefault,
             IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents)
           ) as? [String: Any]
+        // Leave incomplete metadata uncached so the next sample can retry it.
         physicalStorageDevices[identifier] = isPhysicalStorageDevice(characteristics)
       }
       guard physicalStorageDevices[identifier] == true,
@@ -339,55 +330,57 @@ public final class SystemStatsSampler {
     return counters.isEmpty ? nil : counters
   }
 
-  private func readCurrentInterfaces() -> Bool {
+  private func readInterfaceCounters(index: UInt32) -> IOCounters? {
+    routeMIB[5] = Int32(bitPattern: index)
+    if routeBuffer.isEmpty {
+      routeBuffer = [UInt8](repeating: 0, count: Self.routeBufferHeadroom)
+    }
     for attempt in 0..<2 {
-      var length = routeBufferSize
+      var length = routeBuffer.count
       let result = routeMIB.withUnsafeMutableBufferPointer { mib in
-        sysctl(
-          mib.baseAddress,
-          u_int(mib.count),
-          routeBuffer,
-          &length,
-          nil,
-          0
-        )
+        routeBuffer.withUnsafeMutableBytes { buffer in
+          sysctl(mib.baseAddress, u_int(mib.count), buffer.baseAddress, &length, nil, 0)
+        }
       }
 
       if result == 0 {
-        return parseRouteMessages(length: length)
+        return routeBuffer.withUnsafeBytes {
+          Self.parseRouteMessages($0, length: length, interfaceIndex: index)
+        }
       }
-      guard errno == ENOMEM, attempt == 0, resizeRouteBuffer() else {
-        return false
+      guard errno == ENOMEM, attempt == 0 else { return nil }
+      var requiredSize = 0
+      let sizeResult = routeMIB.withUnsafeMutableBufferPointer {
+        sysctl($0.baseAddress, u_int($0.count), nil, &requiredSize, nil, 0)
       }
+      guard sizeResult == 0 else { return nil }
+      let newSize = max(routeBuffer.count * 2, requiredSize + Self.routeBufferHeadroom)
+      routeBuffer = [UInt8](repeating: 0, count: newSize)
     }
-    return false
+    return nil
   }
 
-  private func parseRouteMessages(length: Int) -> Bool {
-    guard let sampledInterfaceName else { return false }
-    let selectedIndex = if_nametoindex(sampledInterfaceName)
-    guard selectedIndex != 0 else { return false }
+  private static func parseRouteMessages(
+    _ buffer: UnsafeRawBufferPointer, length: Int, interfaceIndex: UInt32
+  ) -> IOCounters? {
+    guard (0...buffer.count).contains(length) else { return nil }
     var offset = 0
+    var counters: IOCounters?
     while offset < length {
-      guard length - offset >= 4 else { return false }
-
-      let message = routeBuffer.advanced(by: offset)
-      let messageLength = Int(message.load(as: UInt16.self))
-      let messageType = message.load(fromByteOffset: 3, as: UInt8.self)
-
-      guard messageLength >= 4, messageLength <= length - offset else {
-        return false
-      }
+      guard length - offset >= 4 else { return nil }
+      let messageLength = Int(buffer.loadUnaligned(fromByteOffset: offset, as: UInt16.self))
+      let messageType = buffer.load(fromByteOffset: offset + 3, as: UInt8.self)
+      guard messageLength >= 4, messageLength <= length - offset else { return nil }
 
       if Int32(messageType) == RTM_IFINFO2,
         messageLength >= MemoryLayout<if_msghdr2>.size
       {
-        let info = message.assumingMemoryBound(to: if_msghdr2.self).pointee
+        let info = buffer.loadUnaligned(fromByteOffset: offset, as: if_msghdr2.self)
         let isLoopback = (info.ifm_flags & IFF_LOOPBACK) != 0
 
-        if !isLoopback, UInt32(info.ifm_index) == selectedIndex {
+        if !isLoopback, UInt32(info.ifm_index) == interfaceIndex {
           // One routing layer only: never add a tunnel to its backing link.
-          currentInterfaces[sampledInterfaceName] = IOCounters(
+          counters = IOCounters(
             first: info.ifm_data.ifi_ibytes, second: info.ifm_data.ifi_obytes
           )
         }
@@ -396,30 +389,13 @@ public final class SystemStatsSampler {
       offset += messageLength
     }
 
-    return offset == length
+    return counters
   }
+}
 
-  private func resizeRouteBuffer() -> Bool {
-    guard let requiredSize = Self.requiredRouteBufferSize() else { return false }
-    let newSize = max(routeBufferSize * 2, requiredSize + Self.routeBufferHeadroom)
-
-    routeBuffer.deallocate()
-    routeBufferSize = newSize
-    routeBuffer = UnsafeMutableRawPointer.allocate(
-      byteCount: newSize,
-      alignment: MemoryLayout<if_msghdr2>.alignment
-    )
-    return true
-  }
-
-  private static func requiredRouteBufferSize() -> Int? {
-    var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
-    var size = 0
-    let result = mib.withUnsafeMutableBufferPointer {
-      sysctl($0.baseAddress, u_int($0.count), nil, &size, nil, 0)
-    }
-    return result == 0 ? size : nil
-  }
+struct NetworkInterfaceIdentifier: Hashable {
+  let name: String
+  let index: UInt32
 }
 
 struct IOCounters: Equatable {
@@ -459,11 +435,16 @@ struct CounterRateSampler<Key: Hashable> {
   }
 }
 
-func isPhysicalStorageDevice(_ characteristics: [String: Any]?) -> Bool {
-  guard let interconnect = characteristics?["Physical Interconnect"] as? String,
-    let location = characteristics?["Physical Interconnect Location"] as? String
-  else { return false }
-  return interconnect != "Virtual Interface" && location != "File"
+func isPhysicalStorageDevice(_ characteristics: [String: Any]?) -> Bool? {
+  let interconnect = characteristics?["Physical Interconnect"] as? String
+  let location = characteristics?["Physical Interconnect Location"] as? String
+  if interconnect == "Virtual Interface" || location == "File" || location == "RAM" {
+    return false
+  }
+  guard let interconnect, !interconnect.isEmpty, let location, !location.isEmpty else {
+    return nil
+  }
+  return true
 }
 
 func tickDelta(from previous: UInt32, to current: UInt32) -> UInt64 {

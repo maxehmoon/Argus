@@ -4,6 +4,15 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      run_ventura:
+        description: Run the smoke test on a maintainer-owned macOS 13 runner
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -28,9 +37,32 @@ jobs:
           -scheme Metrics
           -destination 'platform=macOS'
           -derivedDataPath "$RUNNER_TEMP/ArgusTests"
+          -resultBundlePath "$RUNNER_TEMP/ArgusTests.xcresult"
+          -enableCodeCoverage YES
           CODE_SIGNING_ALLOWED=NO
           test
-      - name: Build optimized release
+      - name: Summarise line coverage
+        if: ${{ always() }}
+        run: |
+          result="$RUNNER_TEMP/ArgusTests.xcresult"
+          if [[ -d "$result" ]]; then
+            report="$RUNNER_TEMP/ArgusCoverage.txt"
+            xcrun xccov view --report "$result" > "$report"
+            {
+              printf '### Argus line coverage\n\n'
+              printf '| Target | Lines covered |\n| --- | --- |\n'
+              awk '/^(Argus\.app|libMetricsCore\.a)[[:space:]]/ {print "| " $1 " | " $2 " " $3 " |"}' "$report"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload test and coverage results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: Argus-test-results
+          path: |
+            ${{ runner.temp }}/ArgusTests.xcresult
+            ${{ runner.temp }}/ArgusCoverage.txt
+      - name: Build optimised release
         run: >-
           xcodebuild
           -project Metrics.xcodeproj
@@ -38,5 +70,52 @@ jobs:
           -configuration Release
           -destination 'generic/platform=macOS'
           -derivedDataPath "$RUNNER_TEMP/ArgusRelease"
-          CODE_SIGNING_ALLOWED=NO
+          CODE_SIGNING_ALLOWED=YES
+          CODE_SIGN_IDENTITY=-
+          ENABLE_HARDENED_RUNTIME=NO
           build
+      - name: Package the smoke test
+        run: |
+          app="$RUNNER_TEMP/ArgusRelease/Build/Products/Release/Argus.app"
+          architectures=" $(xcrun lipo -archs "$app/Contents/MacOS/Argus") "
+          [[ "$architectures" == *" arm64 "* && "$architectures" == *" x86_64 "* ]]
+          staging="$RUNNER_TEMP/ArgusSmoke"
+          mkdir -p "$staging"
+          ditto "$app" "$staging/Argus.app"
+          install -m 755 Scripts/smoke-test-app.sh "$staging/smoke-test-app.sh"
+          ditto -c -k "$staging" "$RUNNER_TEMP/ArgusSmoke.zip"
+      - name: Upload the smoke test package
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/ArgusSmoke.zip
+          archive: false
+
+  intel-smoke:
+    needs: test
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ArgusSmoke.zip
+          path: ${{ runner.temp }}
+      - name: Launch Argus and check sampling
+        run: |
+          smoke_dir=$(mktemp -d "$RUNNER_TEMP/ArgusSmoke.XXXXXX")
+          ditto -x -k "$RUNNER_TEMP/ArgusSmoke.zip" "$smoke_dir"
+          "$smoke_dir/smoke-test-app.sh" "$smoke_dir/Argus.app"
+
+  ventura-smoke:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.run_ventura
+    needs: test
+    runs-on: [self-hosted, macOS, argus-ventura]
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ArgusSmoke.zip
+          path: ${{ runner.temp }}
+      - name: Launch Argus and check sampling on Ventura
+        run: |
+          [[ "$(sw_vers -productVersion)" == 13.* ]]
+          smoke_dir=$(mktemp -d "$RUNNER_TEMP/ArgusSmoke.XXXXXX")
+          ditto -x -k "$RUNNER_TEMP/ArgusSmoke.zip" "$smoke_dir"
+          "$smoke_dir/smoke-test-app.sh" "$smoke_dir/Argus.app"

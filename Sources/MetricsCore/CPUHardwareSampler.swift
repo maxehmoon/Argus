@@ -13,12 +13,15 @@ public struct CPUHardwareStats: Sendable, Equatable {
 }
 
 public actor CPUHardwareSampler {
-  private let temperatureReader = SMCTemperatureReader()
-  private let frequencyReader = IOReportFrequencyReader()
+  private lazy var temperatureReader = SMCTemperatureReader()
+  private lazy var frequencyReader = IOReportFrequencyReader()
 
   public init() {}
 
   public func sample() async -> CPUHardwareStats {
+    guard !Task.isCancelled else {
+      return CPUHardwareStats(temperatureCelsius: nil, frequencyMHz: nil)
+    }
     let temperature = temperatureReader.read()
     let frequency = await frequencyReader.read()
     return CPUHardwareStats(
@@ -57,7 +60,8 @@ private struct SMCKeyData {
   )
 }
 
-private final class SMCTemperatureReader {
+final class SMCTemperatureReader {
+  private static let discoveryInterval: Duration = .seconds(30)
   private static let candidateKeys = [
     "TCMz",
     "Tp09", "Tp0T", "Tp01", "Tp05", "Tp0D", "Tp0H", "Tp0L", "Tp0P", "Tp0X",
@@ -71,20 +75,61 @@ private final class SMCTemperatureReader {
     "Tp0V", "Tp0Y", "Tp0e",
   ]
 
-  private var connection: io_connect_t = 0
-  private var availableKeys: [String]?
+  private let connection = SMCConnection()
+  private var availableKeys: [String] = []
+  private var nextDiscovery: ContinuousClock.Instant?
 
-  init() {
-    guard let matching = IOServiceMatching("AppleSMC") else { return }
+  fileprivate func read() -> Double? {
+    read(
+      candidateKeys: Self.candidateKeys,
+      at: .now,
+      prepare: connection.openIfNeeded,
+      temperature: connection.readTemperature
+    )
+  }
+
+  func read(
+    candidateKeys: [String],
+    at now: ContinuousClock.Instant,
+    prepare: () -> Bool,
+    temperature: (String) -> Double?
+  ) -> Double? {
+    let discover = nextDiscovery.map { now >= $0 } ?? true
+    if discover {
+      nextDiscovery = now.advanced(by: Self.discoveryInterval)
+      guard prepare() else { return nil }
+    }
+
+    let keys = discover ? candidateKeys : availableKeys
+    var highestTemperature: Double?
+    for key in keys {
+      guard let value = temperature(key) else { continue }
+      // A failed read can be transient. Keep known keys and retry the others at discovery.
+      if discover && !availableKeys.contains(key) {
+        availableKeys.append(key)
+      }
+      highestTemperature = max(highestTemperature ?? value, value)
+    }
+    return highestTemperature
+  }
+}
+
+private final class SMCConnection {
+  private var connection: io_connect_t = 0
+
+  func openIfNeeded() -> Bool {
+    if connection != 0 { return true }
+    guard let matching = IOServiceMatching("AppleSMC") else { return false }
     let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
-    guard service != 0 else { return }
+    guard service != 0 else { return false }
     defer { IOObjectRelease(service) }
     guard
       IOServiceOpen(service, mach_task_self_, 0, &connection) == kIOReturnSuccess
     else {
       connection = 0
-      return
+      return false
     }
+    return true
   }
 
   deinit {
@@ -93,26 +138,7 @@ private final class SMCTemperatureReader {
     }
   }
 
-  func read() -> Double? {
-    guard connection != 0 else { return nil }
-
-    let keys = availableKeys ?? Self.candidateKeys
-    var validKeys: [String] = []
-    var highestTemperature: Double?
-
-    for key in keys {
-      guard let value = readTemperature(key) else { continue }
-      validKeys.append(key)
-      highestTemperature = max(highestTemperature ?? value, value)
-    }
-
-    if availableKeys == nil {
-      availableKeys = validKeys
-    }
-    return highestTemperature
-  }
-
-  private func readTemperature(_ key: String) -> Double? {
+  func readTemperature(_ key: String) -> Double? {
     guard key.utf8.count == 4 else { return nil }
 
     var input = SMCKeyData()

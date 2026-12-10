@@ -11,34 +11,81 @@ on:
         required: true
         type: string
 
-permissions:
-  contents: write
-  pages: write
-  id-token: write
+concurrency:
+  group: argus-release
+  queue: max
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   build-and-release:
     runs-on: macos-15
+    permissions:
+      contents: write
+      pages: read
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    outputs:
+      release-tag: ${{ steps.publication.outputs.tag }}
+      pages-artifact: ${{ steps.feed-artifact.outputs.name }}
 
     steps:
       - name: Check out release tag
         uses: actions/checkout@v6
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-depth: 0
 
-      - name: Validate release version
+      - name: Check version and publication status
+        id: publication
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           app_version=$(/usr/libexec/PlistBuddy \
             -c 'Print :CFBundleShortVersionString' \
             Resources/Info.plist)
-          if [[ "${RELEASE_TAG}" != "v${app_version}" ]]; then
-            echo "Tag ${RELEASE_TAG} does not match app version ${app_version}." >&2
+          build_number=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Resources/Info.plist)
+          if [[ "${RELEASE_TAG}" != "v${app_version}" ||
+                ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ||
+                ! "${build_number}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Expected a version tag matching CFBundleShortVersionString and an integer CFBundleVersion." >&2
             exit 1
           fi
+          git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}" >/dev/null
+          echo "tag=${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
+
+          published_count=$(gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq length)
+          if [[ "${published_count}" == 0 ]]; then
+            echo "existing=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          latest_tag=$(gh release view --json tagName --jq .tagName)
+          if [[ "${latest_tag}" == "${RELEASE_TAG}" ]]; then
+            echo "existing=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if [[ ! "${latest_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "The latest release tag is not a version in vX.Y.Z format." >&2
+            exit 1
+          fi
+          latest_build=$(git show "refs/tags/${latest_tag}:Resources/Info.plist" |
+            plutil -extract CFBundleVersion raw -o - -)
+          if [[ ! "${latest_build}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "The latest release does not declare an integer CFBundleVersion." >&2
+            exit 1
+          fi
+          highest_tag=$(printf '%s\n' "${latest_tag}" "${RELEASE_TAG}" | sort -V | tail -n 1)
+          if [[ "${highest_tag}" != "${RELEASE_TAG}" || "${build_number}" -le "${latest_build}" ]]; then
+            echo "The version and build number must both advance past ${latest_tag}." >&2
+            exit 1
+          fi
+          echo "existing=false" >> "${GITHUB_OUTPUT}"
 
       - name: Run tests
+        if: steps.publication.outputs.existing == 'false'
         run: >-
           xcodebuild
           -project Metrics.xcodeproj
@@ -48,16 +95,58 @@ jobs:
           CODE_SIGNING_ALLOWED=NO
           test
 
-      - name: Build release app
+      - name: Import Developer ID certificate
+        if: steps.publication.outputs.existing == 'false'
+        env:
+          CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          : "${CERTIFICATE_BASE64:?Configure APPLE_CERTIFICATE_BASE64}"
+          : "${CERTIFICATE_PASSWORD:?Configure APPLE_CERTIFICATE_PASSWORD}"
+          certificate="${RUNNER_TEMP}/argus-developer-id.p12"
+          keychain="${RUNNER_TEMP}/argus-release.keychain-db"
+          keychain_password=$(openssl rand -hex 32)
+          trap 'rm -f "${certificate}"' EXIT
+          printf '%s' "${CERTIFICATE_BASE64}" | base64 --decode > "${certificate}"
+          security create-keychain -p "${keychain_password}" "${keychain}"
+          security set-keychain-settings -lut 7200 "${keychain}"
+          security unlock-keychain -p "${keychain_password}" "${keychain}"
+          security import "${certificate}" -P "${CERTIFICATE_PASSWORD}" -t cert -f pkcs12 \
+            -T /usr/bin/codesign -k "${keychain}"
+          security set-key-partition-list -S apple-tool:,apple: -k "${keychain_password}" "${keychain}"
+          security list-keychains -d user -s "${keychain}"
+
+      - name: Archive and export Developer ID app
+        if: steps.publication.outputs.existing == 'false'
+        env:
+          CODE_SIGN_IDENTITY: Developer ID Application
+          DEVELOPMENT_TEAM: ${{ vars.APPLE_DEVELOPMENT_TEAM }}
         run: ./Scripts/build-app.sh
 
-      - name: Create DMG
-        run: ./Scripts/create-dmg.sh
+      - name: Sign, notarise and staple DMG
+        if: steps.publication.outputs.existing == 'false'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_NOTARISATION_APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_NOTARISATION_PASSWORD }}
+          DEVELOPMENT_TEAM: ${{ vars.APPLE_DEVELOPMENT_TEAM }}
+        run: |
+          : "${APPLE_ID:?Configure APPLE_NOTARISATION_APPLE_ID}"
+          : "${APPLE_PASSWORD:?Configure APPLE_NOTARISATION_PASSWORD}"
+          ./Scripts/create-dmg.sh
+          codesign --sign "Developer ID Application" --timestamp dist/Argus.dmg
+          xcrun notarytool submit dist/Argus.dmg --wait --timeout 30m \
+            --apple-id "${APPLE_ID}" --password "${APPLE_PASSWORD}" --team-id "${DEVELOPMENT_TEAM}"
+          xcrun stapler staple dist/Argus.dmg
+          xcrun stapler validate dist/Argus.dmg
+          codesign --verify --verbose=2 dist/Argus.dmg
 
       - name: Create checksum
-        run: shasum -a 256 dist/Argus.dmg > dist/Argus.dmg.sha256
+        if: steps.publication.outputs.existing == 'false'
+        working-directory: dist
+        run: shasum -a 256 Argus.dmg > Argus.dmg.sha256
 
-      - name: Generate signed update feed
+      - name: Generate update feed and sign the DMG enclosure
+        if: steps.publication.outputs.existing == 'false'
         env:
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: |
@@ -70,23 +159,40 @@ jobs:
           mkdir -p dist/update-feed
           printf '%s' "${SPARKLE_PRIVATE_KEY}" | "${appcast_tool}" \
             --ed-key-file - \
-            --download-url-prefix "https://github.com/maxehmoon/Argus/releases/download/${RELEASE_TAG}/" \
-            --link "https://github.com/maxehmoon/Argus" \
+            --download-url-prefix "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/" \
+            --link "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
             --maximum-versions 1 \
             --maximum-deltas 0 \
             -o dist/update-feed/appcast.xml \
             dist
 
       - name: Publish GitHub release
+        if: steps.publication.outputs.existing == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
           gh release create "${RELEASE_TAG}"
           dist/Argus.dmg
           dist/Argus.dmg.sha256
+          dist/update-feed/appcast.xml
           --verify-tag
+          --latest
           --title "Argus ${RELEASE_TAG#v}"
           --generate-notes
+
+      - name: Restore the published appcast
+        if: steps.publication.outputs.existing == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist/update-feed
+          gh release download "${RELEASE_TAG}" --pattern appcast.xml --dir dist/update-feed
+
+      - name: Validate the appcast and name the Pages artefact
+        id: feed-artifact
+        run: |
+          xmllint --noout --nonet dist/update-feed/appcast.xml
+          echo "name=github-pages-${GITHUB_RUN_ATTEMPT}" >> "${GITHUB_OUTPUT}"
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
@@ -95,15 +201,41 @@ jobs:
         uses: actions/upload-pages-artifact@v4
         with:
           path: dist/update-feed
+          name: ${{ steps.feed-artifact.outputs.name }}
+
+      - name: Remove temporary keychain
+        if: always() && steps.publication.outputs.existing == 'false'
+        run: |
+          keychain="${RUNNER_TEMP}/argus-release.keychain-db"
+          if [[ -f "${keychain}" ]]; then
+            security delete-keychain "${keychain}"
+          fi
 
   deploy-update-feed:
     needs: build-and-release
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
+      - name: Confirm the appcast still belongs to the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build-and-release.outputs.release-tag }}
+        run: |
+          latest_tag=$(gh release view --repo "${GITHUB_REPOSITORY}" --json tagName --jq .tagName)
+          if [[ "${latest_tag}" != "${RELEASE_TAG}" ]]; then
+            echo "Refusing to replace the update feed for ${latest_tag} with ${RELEASE_TAG}." >&2
+            exit 1
+          fi
+
       - name: Publish update feed
         id: deployment
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: ${{ needs.build-and-release.outputs.pages-artifact }}

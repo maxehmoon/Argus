@@ -33,8 +33,9 @@ public final class NetworkProcessSampler: Sendable {
             executable: "/usr/bin/nettop",
             arguments: [
               "-P", "-d", "-x", "-L", "2", "-s", "1", "-t", "external",
-              "-J", "bytes_in,bytes_out", "-n",
-            ]
+              "-J", "time,bytes_in,bytes_out", "-n",
+            ],
+            timeout: .seconds(NetTopOutputParser.maximumElapsedSeconds)
           ),
           let samples = NetTopOutputParser.parseFinalDeltaBlock(
             String(decoding: data, as: UTF8.self))
@@ -51,7 +52,7 @@ public final class NetworkProcessSampler: Sendable {
   {
     var identities: [pid_t: NetworkAppIdentity] = [:]
     identities.reserveCapacity(samples.count)
-    for sample in samples {
+    for sample in samples where sample.hasTraffic {
       guard let processIdentifier = sample.processIdentifier,
         identities[processIdentifier] == nil,
         let identity = NetworkProcessIdentityResolver.identity(
@@ -75,8 +76,12 @@ public final class NetworkProcessSampler: Sendable {
 struct NetTopProcessSample: Sendable, Equatable {
   let name: String
   let processIdentifier: pid_t?
-  let bytesIn: Double
-  let bytesOut: Double
+  let downloadBytesPerSecond: Double
+  let uploadBytesPerSecond: Double
+
+  var hasTraffic: Bool {
+    downloadBytesPerSecond > 0 || uploadBytesPerSecond > 0
+  }
 }
 
 struct NetworkAppIdentity: Sendable, Equatable {
@@ -85,29 +90,48 @@ struct NetworkAppIdentity: Sendable, Equatable {
 }
 
 enum NetTopOutputParser {
+  static let maximumElapsedSeconds = 4.0
+
   static func parseFinalDeltaBlock(_ output: String) -> [NetTopProcessSample]? {
     var headerCount = 0
-    var invalidBlock = false
+    var firstTimestamp: Double?
+    var elapsedSeconds: Double?
     var finalBlock: [NetTopProcessSample] = []
 
     for rawLine in output.split(whereSeparator: \.isNewline) {
       let line = String(rawLine).trimmingCharacters(in: .whitespaces)
       guard !line.isEmpty else { continue }
 
-      if isHeader(line) {
+      if line == "time,,bytes_in,bytes_out," || line == "time,,bytes_in,bytes_out" {
         headerCount += 1
-        invalidBlock = false
-        finalBlock.removeAll(keepingCapacity: true)
-      } else if headerCount > 0 {
-        if let sample = parseDataRow(line) {
-          finalBlock.append(sample)
-        } else {
-          invalidBlock = true
-        }
+        guard headerCount <= 2 else { return nil }
+        continue
       }
+      guard headerCount > 0 else { continue }
+      guard let separator = line.firstIndex(of: ","),
+        let timestamp = secondsSinceMidnight(line[..<separator])
+      else { return nil }
+
+      // Rows are timestamped as nettop writes them. Use the first row of each
+      // block so every process in the ranking uses the same elapsed time.
+      if headerCount == 1 {
+        if firstTimestamp == nil { firstTimestamp = timestamp }
+        continue
+      }
+      if elapsedSeconds == nil {
+        guard let firstTimestamp else { return nil }
+        let difference = timestamp - firstTimestamp
+        let interval = difference < 0 ? difference + 86_400 : difference
+        guard interval > 0, interval <= maximumElapsedSeconds else { return nil }
+        elapsedSeconds = interval
+      }
+      guard let elapsedSeconds,
+        let sample = parseDataRow(line[line.index(after: separator)...], elapsedSeconds: elapsedSeconds)
+      else { return nil }
+      finalBlock.append(sample)
     }
 
-    return headerCount >= 2 && !invalidBlock ? finalBlock : nil
+    return headerCount == 2 ? finalBlock : nil
   }
 
   static func aggregate(
@@ -120,14 +144,14 @@ enum NetTopOutputParser {
     struct Totals {
       let name: String
       let bundlePath: String?
-      var bytesIn: Double
-      var bytesOut: Double
+      var downloadBytesPerSecond: Double
+      var uploadBytesPerSecond: Double
     }
 
     var totalsByApplication: [String: Totals] = [:]
     totalsByApplication.reserveCapacity(samples.count)
 
-    for sample in samples where sample.bytesIn > 0 || sample.bytesOut > 0 {
+    for sample in samples where sample.hasTraffic {
       let identity =
         sample.processIdentifier.flatMap {
           identitiesByProcessIdentifier[$0]
@@ -135,28 +159,28 @@ enum NetTopOutputParser {
       let key = identity.bundlePath.map { "path:\($0)" } ?? "name:\(identity.name)"
 
       if var totals = totalsByApplication[key] {
-        totals.bytesIn += sample.bytesIn
-        totals.bytesOut += sample.bytesOut
+        totals.downloadBytesPerSecond += sample.downloadBytesPerSecond
+        totals.uploadBytesPerSecond += sample.uploadBytesPerSecond
         totalsByApplication[key] = totals
       } else {
         totalsByApplication[key] = Totals(
           name: identity.name,
           bundlePath: identity.bundlePath,
-          bytesIn: sample.bytesIn,
-          bytesOut: sample.bytesOut
+          downloadBytesPerSecond: sample.downloadBytesPerSecond,
+          uploadBytesPerSecond: sample.uploadBytesPerSecond
         )
       }
     }
 
     return totalsByApplication.values
       .sorted { left, right in
-        let leftTotal = left.bytesIn + left.bytesOut
-        let rightTotal = right.bytesIn + right.bytesOut
+        let leftTotal = left.downloadBytesPerSecond + left.uploadBytesPerSecond
+        let rightTotal = right.downloadBytesPerSecond + right.uploadBytesPerSecond
         if leftTotal != rightTotal {
           return leftTotal > rightTotal
         }
-        if left.bytesIn != right.bytesIn {
-          return left.bytesIn > right.bytesIn
+        if left.downloadBytesPerSecond != right.downloadBytesPerSecond {
+          return left.downloadBytesPerSecond > right.downloadBytesPerSecond
         }
         return left.name.localizedCaseInsensitiveCompare(right.name) == .orderedAscending
       }
@@ -165,30 +189,29 @@ enum NetTopOutputParser {
         AppNetworkUsage(
           name: $0.name,
           bundlePath: $0.bundlePath,
-          downloadBytesPerSecond: $0.bytesIn,
-          uploadBytesPerSecond: $0.bytesOut
+          downloadBytesPerSecond: $0.downloadBytesPerSecond,
+          uploadBytesPerSecond: $0.uploadBytesPerSecond
         )
       }
   }
 
-  private static func isHeader(_ line: String) -> Bool {
-    guard let columns = columnsParsedFromRight(line) else { return false }
-    return columns.name.isEmpty
-      && unquoted(columns.second) == "bytes_in"
-      && unquoted(columns.third) == "bytes_out"
+  private static func secondsSinceMidnight(_ timestamp: Substring) -> Double? {
+    let parts = timestamp.split(separator: ":", omittingEmptySubsequences: false)
+    guard parts.count == 3,
+      let hours = Int(parts[0]), (0..<24).contains(hours),
+      let minutes = Int(parts[1]), (0..<60).contains(minutes),
+      let seconds = Double(parts[2]), (0..<60).contains(seconds)
+    else { return nil }
+    return Double(hours * 3600 + minutes * 60) + seconds
   }
 
-  private static func parseDataRow(_ line: String) -> NetTopProcessSample? {
+  private static func parseDataRow(_ line: Substring, elapsedSeconds: Double)
+    -> NetTopProcessSample?
+  {
     guard let columns = columnsParsedFromRight(line),
-      let bytesIn = Double(unquoted(columns.second)),
-      let bytesOut = Double(unquoted(columns.third)),
-      bytesIn.isFinite,
-      bytesOut.isFinite,
-      bytesIn >= 0,
-      bytesOut >= 0
-    else {
-      return nil
-    }
+      let bytesIn = UInt64(unquoted(columns.second)),
+      let bytesOut = UInt64(unquoted(columns.third))
+    else { return nil }
 
     let processField = unquoted(columns.name)
     let process = splitProcessIdentifier(from: processField)
@@ -197,15 +220,15 @@ enum NetTopOutputParser {
     return NetTopProcessSample(
       name: process.name,
       processIdentifier: process.identifier,
-      bytesIn: bytesIn,
-      bytesOut: bytesOut
+      downloadBytesPerSecond: Double(bytesIn) / elapsedSeconds,
+      uploadBytesPerSecond: Double(bytesOut) / elapsedSeconds
     )
   }
 
   private static func columnsParsedFromRight(
-    _ line: String
+    _ line: Substring
   ) -> (name: String, second: String, third: String)? {
-    var content = line[...]
+    var content = line
     if content.last == "," {
       content.removeLast()
     }
